@@ -15,7 +15,7 @@ use crate::library::presets::{
     Preset, PresetFolder, PresetImportFailure, PresetItem, collect_top_level_preset_names,
     load_presets, save_presets, unique_name,
 };
-use crate::merge::focus::natural_key;
+use crate::merge::source::natural_key;
 
 pub(super) const LUT_SIZE: usize = 33;
 const BAKE_VERSION: u32 = 2;

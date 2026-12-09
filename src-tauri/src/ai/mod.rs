@@ -9,5 +9,7 @@ pub mod lama;
 pub mod lens_blur_focus;
 pub mod models;
 pub mod processing;
+pub mod shake_reduction;
+pub mod speech;
 pub mod tiling;
 pub mod upscale;

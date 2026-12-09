@@ -5,6 +5,7 @@ import { FILENAME_VARIABLES, isUniqueFilenameTemplate } from '../../types/export
 import Text from '../ui/Text';
 import { TextVariants } from '../../types/typography';
 import { useSettingsStore } from '../../store/useSettingsStore';
+import { useModalGate } from '../../store/useUIStore';
 
 interface ImportSettingsModalProps {
   fileCount: number;
@@ -16,6 +17,7 @@ interface ImportSettingsModalProps {
 export default function ImportSettingsModal({ fileCount, isOpen, onClose, onSave }: ImportSettingsModalProps) {
   const { t } = useTranslation();
   const [isMounted, setIsMounted] = useState(false);
+  useModalGate(isOpen, onClose);
   const [show, setShow] = useState(false);
 
   const [filenameTemplate, setFilenameTemplate] = useState('{original_filename}');
@@ -65,11 +67,9 @@ export default function ImportSettingsModal({ fileCount, isOpen, onClose, onSave
     (e: any) => {
       if (e.key === 'Enter') {
         handleSave();
-      } else if (e.key === 'Escape') {
-        onClose();
       }
     },
-    [handleSave, onClose],
+    [handleSave],
   );
 
   const handleVariableClick = (variable: string) => {

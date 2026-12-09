@@ -146,17 +146,17 @@ pub struct GlobalAdjustments {
     pub wb_lms_to_rgb_matrix: GpuMat3,
 
     pub source_peak: f32,
-    pub color_grading_black_hold: f32,
-    _pad_cg3: f32,
-    _pad_cg4: f32,
+    pub grain_shift_x: f32,
+    pub grain_shift_y: f32,
+    pub texel_scale: f32,
     pub color_grading_shadows: ColorGradeSettings,
     pub color_grading_midtones: ColorGradeSettings,
     pub color_grading_highlights: ColorGradeSettings,
     pub color_grading_global: ColorGradeSettings,
     pub color_grading_blending: f32,
     pub color_grading_balance: f32,
-    pub vignette_frame_cos: f32,
-    pub vignette_frame_sin: f32,
+    pub color_grading_black_hold: f32,
+    _pad3: f32,
 
     pub color_calibration: ColorCalibrationSettings,
 
@@ -169,9 +169,10 @@ pub struct GlobalAdjustments {
     pub red_curve_count: u32,
     pub green_curve_count: u32,
     pub blue_curve_count: u32,
-    /// Crop rectangle the creative vignette is relative to, as normalized center and
-    /// size in the rotated frame of the input. Zero size means the whole input.
-    pub vignette_frame: [f32; 4],
+    pub pixelate: f32,
+    _pad_end2: f32,
+    _pad_end3: f32,
+    _pad_end4: f32,
 
     pub glow_amount: f32,
     pub halation_amount: f32,
@@ -179,6 +180,7 @@ pub struct GlobalAdjustments {
     pub sharpness_threshold: f32,
 
     pub monochrome: MonochromeSettings,
+    pub frame_view: [[f32; 4]; 2],
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Pod, Zeroable, Default)]
@@ -217,8 +219,8 @@ pub struct MaskAdjustments {
     pub color_grading_global: ColorGradeSettings,
     pub color_grading_blending: f32,
     pub color_grading_balance: f32,
+    pub pixelate: f32,
     pub color_grading_black_hold: f32,
-    _pad6: f32,
 
     pub hsl: [HslColor; 8],
     pub luma_curve: [Point; 16],
@@ -796,13 +798,9 @@ fn get_global_adjustments_from_json(
         wb_lms_to_rgb_matrix: mat3_to_gpu_mat3(rgb_to_lms.inverse()),
 
         source_peak,
-        color_grading_black_hold: if color_grading_visible {
-            cg_obj["blackHold"].as_f64().unwrap_or(0.0) as f32 / SCALES.color_grading_black_hold
-        } else {
-            0.0
-        },
-        _pad_cg3: 0.0,
-        _pad_cg4: 0.0,
+        grain_shift_x: 0.0,
+        grain_shift_y: 0.0,
+        texel_scale: 1.0,
         color_grading_shadows: if color_grading_visible {
             parse_color_grade_settings(&cg_obj["shadows"])
         } else {
@@ -833,8 +831,12 @@ fn get_global_adjustments_from_json(
         } else {
             0.0
         },
-        vignette_frame_cos: 1.0,
-        vignette_frame_sin: 0.0,
+        color_grading_black_hold: if color_grading_visible {
+            cg_obj["blackHold"].as_f64().unwrap_or(0.0) as f32 / SCALES.color_grading_black_hold
+        } else {
+            0.0
+        },
+        _pad3: 0.0,
 
         color_calibration: color_cal_settings,
 
@@ -851,7 +853,10 @@ fn get_global_adjustments_from_json(
         red_curve_count: red_points.len() as u32,
         green_curve_count: green_points.len() as u32,
         blue_curve_count: blue_points.len() as u32,
-        vignette_frame: [0.0; 4],
+        pixelate: get_val("pixelate", "pixelateAmount", 1.0, None),
+        _pad_end2: 0.0,
+        _pad_end3: 0.0,
+        _pad_end4: 0.0,
 
         glow_amount: get_val("creative", "glowAmount", SCALES.glow, None),
         halation_amount: get_val("creative", "halationAmount", SCALES.halation, None),
@@ -872,6 +877,7 @@ fn get_global_adjustments_from_json(
         } else {
             MonochromeSettings::default()
         },
+        frame_view: [[0.0; 4]; 2],
     }
 }
 
@@ -1002,12 +1008,12 @@ fn get_mask_adjustments_from_json(
         } else {
             0.0
         },
+        pixelate: get_val("pixelate", "pixelateAmount", 1.0),
         color_grading_black_hold: if color_grading_visible {
             cg_obj["blackHold"].as_f64().unwrap_or(0.0) as f32 / SCALES.color_grading_black_hold
         } else {
             0.0
         },
-        _pad6: 0.0,
 
         hsl: if color_mixer_visible {
             parse_hsl_adjustments(&adj.get("hsl").cloned().unwrap_or_default())

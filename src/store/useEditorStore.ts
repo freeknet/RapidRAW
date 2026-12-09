@@ -1,6 +1,9 @@
 import { RefObject } from 'react';
 import { create } from 'zustand';
 import debounce from 'lodash.debounce';
+import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'react-toastify';
+import { Invokes } from '../types/invokes';
 import { Adjustments, INITIAL_ADJUSTMENTS, MaskContainer, CropGeometry, pickCropGeometry } from '../utils/adjustments';
 import {
   SelectedImage,
@@ -18,6 +21,7 @@ import { describeHistoryChange, isSameValue } from '../utils/editHistory';
 import { HslMixerProperty } from '../utils/hslMixer';
 import { getCroppedDimensions } from '../utils/cropUtils';
 import { getDevicePixelRatio } from '../utils/displayScale';
+import type { SubjectBox } from '../utils/maskUtils';
 
 export type CenterMarker = 'vignette' | 'centre';
 
@@ -87,6 +91,7 @@ interface EditorState {
   activeRelightLightId: string | null;
   activeCenterMarker: CenterMarker | null;
   mixerPickerProperty: HslMixerProperty | null;
+  keyPickerMaskId: string | null;
   isGuidedPerspectiveActive: boolean;
   liveRotation: number | null;
   liveCropSize: ImageDimensions | null;
@@ -103,9 +108,11 @@ interface EditorState {
   isGeneratingAi: boolean;
   aiDenoiseProgress: Record<string, number>;
   aiUpscaleProgress: Record<string, number>;
+  aiShakeReductionProgress: Record<string, number>;
   isAIConnectorConnected: boolean;
   wgpuPhase: WgpuPhase;
   patchesSentToBackend: Set<string>;
+  shownBoxes: Record<string, { from: string; box: SubjectBox }>;
 
   // Clipboard
   copiedSectionAdjustments: any | null;
@@ -124,7 +131,18 @@ interface EditorState {
   goToHistoryIndex: (index: number) => void;
 }
 
-export const getZoomContentSize = (state: Pick<EditorState, 'originalSize' | 'adjustments'>): ImageDimensions =>
+export const croppedImageSize = (
+  image: { width: number; height: number } | null | undefined,
+  orientationSteps: number | undefined,
+  crop: Adjustments['crop'],
+): ImageDimensions | null =>
+  image?.width && image?.height ? getCroppedDimensions(image.width, image.height, orientationSteps || 0, crop) : null;
+
+export const getZoomContentSize = (
+  state: Pick<EditorState, 'originalSize' | 'adjustments'>,
+  canvas: ImageDimensions | null = null,
+): ImageDimensions =>
+  canvas ??
   getCroppedDimensions(
     state.originalSize.width,
     state.originalSize.height,
@@ -132,8 +150,11 @@ export const getZoomContentSize = (state: Pick<EditorState, 'originalSize' | 'ad
     state.adjustments.crop,
   );
 
-export const getZoomPercent = (state: Pick<EditorState, 'originalSize' | 'adjustments' | 'displaySize'>): number => {
-  const contentWidth = getZoomContentSize(state).width;
+export const getZoomPercent = (
+  state: Pick<EditorState, 'originalSize' | 'adjustments' | 'displaySize'>,
+  canvas: ImageDimensions | null = null,
+): number => {
+  const contentWidth = getZoomContentSize(state, canvas).width;
   return contentWidth > 0 && state.displaySize.width > 0
     ? (state.displaySize.width * getDevicePixelRatio()) / contentWidth
     : 1.0;
@@ -158,9 +179,16 @@ export const debouncedSetHistory = debounce((newAdj: Adjustments, label?: string
   useEditorStore.getState().pushHistory(newAdj, label);
 }, 500);
 
+export const debouncedSave = debounce((path: string, adjustmentsToSave: Adjustments) => {
+  invoke(Invokes.SaveMetadataAndUpdateThumbnail, { path, adjustments: adjustmentsToSave }).catch((err) => {
+    console.error('Auto-save failed:', err);
+    toast.error(`Failed to save changes: ${err}`);
+  });
+}, 300);
+
 type CanvasToolState = Pick<
   EditorState,
-  'isWbPickerActive' | 'isRelightPickerActive' | 'activeCenterMarker' | 'mixerPickerProperty'
+  'isWbPickerActive' | 'isRelightPickerActive' | 'activeCenterMarker' | 'mixerPickerProperty' | 'keyPickerMaskId'
 >;
 
 export const canvasToolState = (activeTool: Partial<CanvasToolState> = {}): CanvasToolState => ({
@@ -168,6 +196,7 @@ export const canvasToolState = (activeTool: Partial<CanvasToolState> = {}): Canv
   isRelightPickerActive: false,
   activeCenterMarker: null,
   mixerPickerProperty: null,
+  keyPickerMaskId: null,
   ...activeTool,
 });
 
@@ -217,6 +246,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   activeRelightLightId: null,
   activeCenterMarker: null,
   mixerPickerProperty: null,
+  keyPickerMaskId: null,
   isGuidedPerspectiveActive: false,
   liveRotation: null,
   liveCropSize: null,
@@ -234,9 +264,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   isGeneratingAi: false,
   aiDenoiseProgress: {},
   aiUpscaleProgress: {},
+  aiShakeReductionProgress: {},
   isMaskControlHovered: false,
   wgpuPhase: 'hidden',
   patchesSentToBackend: new Set<string>(),
+  shownBoxes: {},
 
   setEditor: (updater) => set((state) => (typeof updater === 'function' ? updater(state) : updater)),
 
@@ -317,14 +349,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 }));
 
+export const canvasToolActive = (state: EditorState) =>
+  state.isWbPickerActive ||
+  state.isRelightPickerActive ||
+  state.activeCenterMarker !== null ||
+  state.mixerPickerProperty !== null ||
+  state.keyPickerMaskId !== null ||
+  state.isStraightenActive;
+
 export const cancelCanvasTool = (): boolean => {
   const state = useEditorStore.getState();
-  const isActive =
-    state.isWbPickerActive ||
-    state.isRelightPickerActive ||
-    state.activeCenterMarker !== null ||
-    state.mixerPickerProperty !== null ||
-    state.isStraightenActive;
+  const isActive = canvasToolActive(state);
   if (isActive) state.setEditor({ ...canvasToolState(), isStraightenActive: false });
   return isActive;
 };

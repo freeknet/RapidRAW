@@ -1,4 +1,4 @@
-use crate::decode::formats::is_supported_image_file;
+use crate::decode::formats::{is_supported_image_file, is_video_project_file};
 use crate::library::albums::{add_to_album, sync_album_path_changes};
 use crate::library::sidecars::{parse_sidecar_name, parse_virtual_path};
 use crate::metadata::exif_processing;
@@ -7,12 +7,14 @@ use crate::platform::android::*;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use memmap2::{Mmap, MmapOptions};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::process::Command;
+use std::sync::LazyLock;
 use std::{fmt, fs, thread};
 use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
@@ -169,12 +171,43 @@ pub fn write_unique_output(
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
                     temporary = error.file;
                 }
+                Err(error) if is_exclusive_rename_unsupported(&error.error) => {
+                    temporary = error.file;
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                    {
+                        Ok(_) => {
+                            if let Err(error) = temporary.persist(&path) {
+                                let _ = fs::remove_file(&path);
+                                return Err(error.error);
+                            }
+                            return Ok(path);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 Err(error) => return Err(error.error),
             }
         }
         counter = counter
             .checked_add(1)
             .ok_or_else(|| io::Error::other("No available output filename"))?;
+    }
+}
+
+fn is_exclusive_rename_unsupported(error: &std::io::Error) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied => true,
+        #[cfg(unix)]
+        _ => matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP
+        ),
+        #[cfg(not(unix))]
+        _ => false,
     }
 }
 
@@ -234,6 +267,13 @@ fn is_sync_unsupported(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP)
 }
 
+fn copy_entry(app_handle: &AppHandle, source: &Path, dest: &Path) -> Result<(), String> {
+    if is_video_project_file(source) {
+        return crate::video::project_files::copy_project(app_handle, source, dest);
+    }
+    fs::copy(source, dest).map(drop).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn duplicate_file(
     path: String,
@@ -272,9 +312,10 @@ pub fn duplicate_file(
         counter += 1;
     }
 
-    fs::copy(&source_path, &dest_path).map_err(|e| e.to_string())?;
+    copy_entry(&app_handle, &source_path, &dest_path)?;
 
     if source_sidecar_path.exists()
+        && !is_video_project_file(&source_path)
         && let Some(dest_str) = dest_path.to_str()
     {
         let (_, dest_sidecar_path) = parse_virtual_path(dest_str);
@@ -303,6 +344,9 @@ pub fn duplicate_file(
 
 fn find_all_associated_files(source_image_path: &Path) -> Result<Vec<PathBuf>, String> {
     let mut associated_files = vec![source_image_path.to_path_buf()];
+    if is_video_project_file(source_image_path) {
+        return Ok(associated_files);
+    }
 
     let mut rrexif_name = source_image_path
         .file_name()
@@ -428,11 +472,24 @@ pub async fn copy_files(
     }
 
     for (source, dest) in operations_to_perform {
-        fs::copy(&source, &dest)
+        copy_entry(&app_handle, &source, &dest)
             .map_err(|e| format!("Copy failed for {}: {}", source.display(), e))?;
     }
 
     Ok(())
+}
+
+#[derive(Eq, PartialEq, Hash)]
+enum DestinationKey {
+    Folded(String),
+    Exact(std::ffi::OsString),
+}
+
+fn destination_key(file_name: &std::ffi::OsStr) -> DestinationKey {
+    match file_name.to_str() {
+        Some(name) => DestinationKey::Folded(name.to_lowercase()),
+        None => DestinationKey::Exact(file_name.to_os_string()),
+    }
 }
 
 #[tauri::command]
@@ -440,7 +497,7 @@ pub async fn move_files(
     source_paths: Vec<String>,
     destination_folder: String,
     app_handle: AppHandle,
-) -> Result<(), String> {
+) -> Result<HashMap<String, String>, String> {
     let dest_path = Path::new(&destination_folder);
     if !dest_path.is_dir() {
         return Err(format!(
@@ -459,6 +516,7 @@ pub async fn move_files(
     }
 
     let mut operations_to_perform = Vec::new();
+    let mut planned_destinations: HashMap<DestinationKey, PathBuf> = HashMap::new();
     let mut renames = HashMap::new();
 
     for source_image_path in &unique_source_images {
@@ -476,18 +534,33 @@ pub async fn move_files(
         for file_to_move in &all_files_to_move {
             if let Some(file_name) = file_to_move.file_name() {
                 let dest_file_path = dest_path.join(file_name);
+                let dest_key = destination_key(file_name);
 
-                if dest_file_path.exists()
-                    || operations_to_perform
-                        .iter()
-                        .any(|(_, dest, _)| *dest == dest_file_path)
-                {
+                if let Some(existing_dest) = planned_destinations.get(&dest_key) {
+                    let detail = if *existing_dest != dest_file_path {
+                        let existing_name = existing_dest
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        format!(" (conflicts with {} ignoring case)", existing_name)
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!(
+                        "Move aborted: File already exists at destination: {}{}",
+                        dest_file_path.display(),
+                        detail
+                    ));
+                }
+
+                if dest_file_path.exists() {
                     return Err(format!(
                         "Move aborted: File already exists at destination: {}",
                         dest_file_path.display()
                     ));
                 }
 
+                planned_destinations.insert(dest_key, dest_file_path.clone());
                 operations_to_perform.push((file_to_move.clone(), dest_file_path, is_remote));
             }
         }
@@ -534,7 +607,7 @@ pub async fn move_files(
     renames.retain(|source, _| moved.contains(Path::new(source)));
     sync_album_path_changes(&app_handle, Some(&renames), None, None);
 
-    result
+    result.map(|_| renames)
 }
 
 #[tauri::command]
@@ -704,11 +777,16 @@ pub fn delete_files_with_associated(
 
     let mut stems_by_dir: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut deletions = HashSet::new();
+    let mut files_to_trash = HashSet::new();
 
     for path_str in &paths {
         deletions.insert(path_str.clone());
         let (source_path, _) = parse_virtual_path(path_str);
-        if let (Some(stem), Some(parent)) = (
+        if is_video_project_file(&source_path) {
+            if source_path.is_file() {
+                files_to_trash.insert(source_path);
+            }
+        } else if let (Some(stem), Some(parent)) = (
             source_path.file_stem().and_then(|s| s.to_str()),
             source_path.parent(),
         ) {
@@ -718,12 +796,6 @@ pub fn delete_files_with_associated(
                 .insert(stem.to_string());
         }
     }
-
-    if stems_by_dir.is_empty() {
-        return Ok(());
-    }
-
-    let mut files_to_trash = HashSet::new();
 
     for (parent_dir, stems_to_delete) in stems_by_dir {
         if let Ok(entries) = fs::read_dir(parent_dir) {
@@ -821,7 +893,10 @@ pub async fn import_files(
                             .replace("YYYY", "%Y")
                             .replace("MM", "%m")
                             .replace("DD", "%d");
-                        let subfolder = file_date.format(&date_format_str).to_string();
+                        let subfolder = file_date
+                            .with_timezone(&chrono::Local)
+                            .format(&date_format_str)
+                            .to_string();
                         final_dest_folder.push(subfolder);
                     }
 
@@ -875,7 +950,10 @@ pub async fn import_files(
                         .replace("YYYY", "%Y")
                         .replace("MM", "%m")
                         .replace("DD", "%d");
-                    let subfolder = file_date.format(&date_format_str).to_string();
+                    let subfolder = file_date
+                        .with_timezone(&chrono::Local)
+                        .format(&date_format_str)
+                        .to_string();
                     final_dest_folder.push(subfolder);
                 }
 
@@ -984,6 +1062,9 @@ pub async fn import_files(
     Ok(())
 }
 
+static PADDED_SEQUENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{sequence:(\d{1,2})\}").unwrap());
+
 pub fn generate_filename_from_template(
     template: &str,
     original_path: &std::path::Path,
@@ -1008,6 +1089,12 @@ pub fn generate_filename_from_template(
     result = result.replace("{original_filename}", stem);
     result = result.replace("{original_filename_number}", filename_number);
     result = result.replace("{sequence}", &sequence_str);
+    result = PADDED_SEQUENCE
+        .replace_all(&result, |caps: &regex::Captures| {
+            let width: usize = caps[1].parse().unwrap_or(0);
+            format!("{:0width$}", sequence)
+        })
+        .into_owned();
     result = result.replace("{YYYY}", &local_date.format("%Y").to_string());
     result = result.replace("{MM}", &local_date.format("%m").to_string());
     result = result.replace("{DD}", &local_date.format("%d").to_string());
@@ -1097,6 +1184,10 @@ pub fn rename_files(
     let mut sidecar_operations: Vec<Vec<(PathBuf, PathBuf)>> = Vec::new();
     for (original_path, new_path) in &operations {
         let mut image_sidecars = Vec::new();
+        if is_video_project_file(original_path) {
+            sidecar_operations.push(image_sidecars);
+            continue;
+        }
         let parent = original_path
             .parent()
             .ok_or("Could not get parent directory")?;
